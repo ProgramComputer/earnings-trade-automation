@@ -76,6 +76,46 @@ def fetch_activities(client, after, account_fingerprint):
         token = next_token
 
 
+def match_worthless_expiry(trade, activities):
+    """Accept only Alpaca expiry receipts that cover both legs of this trade.
+
+    A contract's expiry date alone is never evidence: each leg needs executed
+    OPEXP records on its own expiry date, and any exercise or assignment of
+    either leg leaves the trade for review.
+    """
+    short = str(trade["Short Symbol"]).upper()
+    long = str(trade["Long Symbol"]).upper()
+    opened = date.fromisoformat(trade["Open Date"])
+    remaining = int(trade["remaining_quantity"] or 0)
+    filled = int(trade["filled_quantity"] or 0)
+    settled = [a for a in activities if str(a.get("symbol", "")).upper() in {short, long}
+               and activity_day(a) >= opened]
+    if any(a.get("activity_type") in {"OPASN", "OPEXC"} for a in settled):
+        raise AssignmentEvidenceError("An exercise or assignment of this spread needs review")
+    expired = {}
+    for symbol in (short, long):
+        parsed = re.fullmatch(r"[A-Z]+(\d{6})[CP]\d{8}", symbol)
+        if not parsed:
+            raise AssignmentEvidenceError("Expiry settlement requires standard option symbols")
+        expiry = date(2000 + int(parsed[1][:2]), int(parsed[1][2:4]), int(parsed[1][4:]))
+        receipts = [a for a in settled if a.get("activity_type") == "OPEXP" and str(a.get("symbol", "")).upper() == symbol]
+        for a in receipts:
+            if (a.get("status") != "executed" or activity_day(a) != expiry
+                    or number(a.get("net_amount", 0)) != 0 or integer(a.get("qty")) == 0):
+                raise AssignmentEvidenceError("Expiry receipt is not a confirmed worthless expiry")
+        expired[symbol] = (sum(abs(integer(a.get("qty"))) for a in receipts), receipts, expiry)
+    # Long calls sold after the short expired leave fewer open than expired short.
+    if remaining <= 0 or expired[long][0] != remaining or not remaining <= expired[short][0] <= filled:
+        raise AssignmentEvidenceError("Expiry receipts do not cover the open contracts")
+    ids = sorted(str(a["id"]) for symbol in (short, long) for a in expired[symbol][1])
+    return {
+        "trade_id": trade["trade_id"], "contracts": remaining,
+        "expiry_date": expired[long][2].isoformat(),
+        "fill_id": f"opexp-{min(str(a['id']) for a in expired[long][1])}",
+        "activity_ids": json.dumps(ids),
+    }
+
+
 def match_call_assignment(trade, activities, short_contract, long_contract):
     """Accept only a complete, unambiguous standard-call assignment of this trade.
 

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 import yfinance as yf
-from assignment_recovery import AssignmentEvidenceError, fetch_activities, match_call_assignment
+from assignment_recovery import AssignmentEvidenceError, fetch_activities, match_call_assignment, match_worthless_expiry
 from dotenv import load_dotenv
 from alpaca.common.exceptions import APIError
 from alpaca.trading.enums import PositionIntent
@@ -1333,6 +1333,47 @@ def paper_assignment(client, trade, equities, options, identity, read_only):
     return "ASSIGNED_SHORT_STOCK" if stock_expected<0 else "ASSIGNED_STOCK_COVERED_LONG_REMAINS"
 
 
+def record_expiry_settlement(trade_id, receipt):
+    """Close the remaining contracts at $0 once both legs expired worthless."""
+    with db(write=True) as conn:
+        trade=conn.execute("SELECT * FROM trades WHERE trade_id=?",(trade_id,)).fetchone()
+        if conn.execute("SELECT 1 FROM fills WHERE broker_activity_id=?",(receipt["fill_id"],)).fetchone():
+            return
+        remaining=int(trade["remaining_quantity"] or 0) if trade else 0
+        if not trade or remaining!=receipt["contracts"]:
+            raise ReconciliationFailure("Expiry receipts no longer match the trade's open contracts")
+        alloc_cf=int(trade["opening_cash_flow_cents"] or 0)-int(trade["allocated_open_cash_flow_cents"] or 0)
+        alloc_fees=int(trade["opening_fees_cents"] or 0)-int(trade["allocated_open_fees_cents"] or 0)
+        realized=alloc_cf-alloc_fees
+        unknown=conn.execute("SELECT 1 FROM fills WHERE trade_id=? AND phase='open' AND commission_status='unavailable' LIMIT 1",(trade_id,)).fetchone()
+        conn.execute('''INSERT INTO fills(fill_id,trade_id,parent_trade_id,broker_order_id,broker_activity_id,phase,method,
+          cumulative_order_filled_quantity,filled_quantity,price,cash_flow_cents,fees_cents,allocated_open_cash_flow_cents,
+          allocated_open_fees_cents,realized_pnl_cents,commission_status,occurred_at,close_reason,sync_status)
+          VALUES(?,?,?,NULL,?,'close','expired_worthless',?,?,'0',0,0,?,?,?,?,?,'confirmed_expired_worthless','pending')''',
+          (receipt["fill_id"],trade_id,trade["parent_trade_id"] or trade_id,receipt["fill_id"],remaining,remaining,
+           alloc_cf,alloc_fees,realized,"unavailable" if unknown else "confirmed",receipt["expiry_date"]))
+        conn.execute('''UPDATE trades SET "Close Date"=?,"Close Price"=0,closed_quantity=COALESCE(closed_quantity,0)+?,remaining_quantity=0,
+          allocated_open_cash_flow_cents=COALESCE(allocated_open_cash_flow_cents,0)+?,allocated_open_fees_cents=COALESCE(allocated_open_fees_cents,0)+?,
+          realized_pnl_cents=COALESCE(realized_pnl_cents,0)+?,lifecycle_status='CLOSED',close_sync_status='pending',
+          close_method='expired_worthless',close_reason='confirmed_expired_worthless',reconciliation_status='EXPIRED_WORTHLESS',updated_at=?
+          WHERE trade_id=?''',
+          (receipt["expiry_date"],remaining,alloc_cf,alloc_fees,realized,stamp(),trade_id))
+        enqueue_fill(conn,trade_id,receipt["fill_id"],"close")
+
+
+def expired_spread_settlement(client, trade, identity, read_only):
+    """Settle a spread whose legs both left the account at expiry, from Alpaca's receipts."""
+    try:
+        activities=fetch_activities(client,(date.fromisoformat(trade["Open Date"])-timedelta(days=1)).isoformat(),identity["account_fingerprint"])
+        receipt=match_worthless_expiry(trade,activities)
+    except Exception as exc:
+        raise ReconciliationFailure(f"Expiry settlement could not be verified: {redact(exc)}") from exc
+    if not read_only:
+        record_expiry_settlement(trade["trade_id"],receipt)
+    print(f"Verified PAPER expiry: {trade['Ticker']} contracts={receipt['contracts']} expired worthless on {receipt['expiry_date']} receipts={len(json.loads(receipt['activity_ids']))}")
+    return "EXPIRED_WORTHLESS"
+
+
 def reconcile_broker_state(client,read_only=False,broker_mode=None,broker_identity=None):
     _,configured_name,_=configured_mode()
     if broker_mode is not None and broker_mode!=configured_name:
@@ -1397,7 +1438,12 @@ def reconcile_broker_state(client,read_only=False,broker_mode=None,broker_identi
         elif long_qty==qty and short_qty==-qty: resolutions[tid]="MATCHED_SPREAD"
         elif long_qty==qty and short_qty==0 and confirmed_expired(client,short): resolutions[tid]="SHORT_EXPIRED_LONG_REMAINS"
         elif long_qty==0 and short_qty==0 and confirmed_expired(client,short) and confirmed_expired(client,long):
-            discrepancies.append({"type":"expired_positions_absent_settlement_unverified","trade_id":tid,"short_symbol":short,"long_symbol":long})
+            try:
+                if broker_mode!="PAPER":
+                    raise ReconciliationFailure("Expiry settlement is verified only for PAPER accounts")
+                resolutions[tid]=expired_spread_settlement(client,trade,broker_identity,read_only)
+            except ReconciliationFailure as exc:
+                discrepancies.append({"type":"expired_positions_absent_settlement_unverified","trade_id":tid,"short_symbol":short,"long_symbol":long,"reason":str(exc)})
         else: discrepancies.append({"type":"position_quantity_mismatch","trade_id":tid,"short_symbol":short,"expected_short":str(-qty),"broker_short":str(short_qty),"long_symbol":long,"expected_long":str(qty),"broker_long":str(long_qty)})
     for symbol,qty in options.items():
         if qty and symbol not in expected: discrepancies.append({"type":"unmatched_broker_option_position","symbol":symbol,"quantity":str(qty)})
